@@ -333,6 +333,7 @@ bbc_iplayer = load_provider_script("bbc_iplayer")
 paramountplus = load_provider_script("paramountplus")
 crunchyroll = load_provider_script("crunchyroll")
 tubi = load_provider_script("tubi")
+pluto = load_provider_script("pluto")
 
 PROVIDER_HANDLERS = [
     ("amazon", amazon.NAME, amazon.is_supported_url),
@@ -344,6 +345,7 @@ PROVIDER_HANDLERS = [
     ("paramountplus", paramountplus.NAME, paramountplus.is_supported_url),
     ("crunchyroll", crunchyroll.NAME, crunchyroll.is_supported_url),
     ("tubi", tubi.NAME, tubi.is_supported_url),
+    ("pluto", pluto.NAME, pluto.is_supported_url),
 ]
 
 
@@ -460,6 +462,8 @@ def scrape_url(url: str) -> Metadata:
         return metadata_from_provider_dict(crunchyroll.extract_metadata(normalized), detail_link=url)
     if provider == "tubi":
         return metadata_from_provider_dict(tubi.extract_metadata(normalized), detail_link=url)
+    if provider == "pluto":
+        return metadata_from_provider_dict(pluto.extract_metadata(normalized), detail_link=url)
     raise UnsupportedProviderError(UNSUPPORTED_PROVIDER_MESSAGE)
 
 
@@ -1102,6 +1106,11 @@ def netflix_movie_name(meta: Metadata) -> str:
     return safe_filename(f"{title} ({meta.year})") if meta.year.isdigit() else title
 
 
+def pluto_movie_name(meta: Metadata) -> str:
+    title = safe_filename(meta.title)
+    return safe_filename(f"{title} ({meta.year})") if meta.year.isdigit() else title
+
+
 def is_tubi_movie(meta: Metadata) -> bool:
     return meta.source_site == tubi.NAME and meta.media_kind.casefold() == "movie"
 
@@ -1182,6 +1191,40 @@ def organize_netflix_movie(
             shutil.move(str(source), str(target))
     video = next((target for target in targets if target.suffix.casefold() in VIDEO_EXTENSIONS), None)
     return MediaMatch(destination, video or match.video_path, base, match.score)
+
+
+def organize_pluto_movie(
+    match: MediaMatch,
+    meta: Metadata,
+    settings: dict[str, Any],
+    explicit_folder: str = "",
+    skip_existing: bool = False,
+) -> MediaMatch:
+    if meta.source_site != pluto.NAME or meta.media_kind.casefold() != "movie" or not match.video_path.exists():
+        return match
+    base = pluto_movie_name(meta)
+    destination = (
+        match.folder
+        if explicit_folder and normalize_match_key(match.folder.name) == normalize_match_key(base)
+        else (match.folder if explicit_folder else settings_output_dir(settings) / pluto.NAME) / base
+    )
+    stem = match.video_path.stem
+    related = [
+        path for path in match.folder.iterdir()
+        if path.is_file()
+        and path.suffix.casefold() in VIDEO_EXTENSIONS | {".srt", ".vtt", ".ass", ".ssa", ".sub"}
+        and (path.stem == stem or path.name.startswith(stem + "."))
+    ]
+    targets = [destination / (base + path.name[len(stem):]) for path in related]
+    if resolve_or_validate_media_targets(list(zip(related, targets)), related, pluto.NAME, skip_existing=skip_existing):
+        video = next((target for target in targets if target.suffix.casefold() in VIDEO_EXTENSIONS), match.video_path)
+        return MediaMatch(destination, video, base, match.score)
+    destination.mkdir(parents=True, exist_ok=True)
+    for source, target in zip(related, targets):
+        if source != target:
+            shutil.move(str(source), str(target))
+    video = next((target for target in targets if target.suffix.casefold() in VIDEO_EXTENSIONS), match.video_path)
+    return MediaMatch(destination, video, base, match.score)
 
 
 def paramountplus_movie_name(meta: Metadata) -> str:
@@ -2182,6 +2225,73 @@ def save_netflix_series_metadata(
     for canonical in bundled:
         saved.extend(save_netflix_series_optional_videos(series, canonical))
     print(f"Netflix Queue Mode found {len(matches)} local episode(s) and saved {len(saved)} item(s).")
+    return saved
+
+
+def save_pluto_series_metadata(
+    meta: Metadata,
+    settings: dict[str, Any],
+    explicit_folder: str = "",
+    skip_existing: bool = False,
+) -> list[Path] | None:
+    if meta.source_site != pluto.NAME or meta.media_kind.casefold() not in {"series", "episode"}:
+        return None
+    series = metadata_from_provider_dict(meta.series_metadata) if meta.series_metadata else meta
+    catalog = meta.series_episodes or series.series_episodes
+    if not catalog:
+        raise ValueError("Pluto TV did not expose an episode catalog for this title.")
+    meta.series_episodes = list(catalog)
+    matches = netflix_media_groups(meta, settings, explicit_folder)
+    if not matches:
+        if explicit_folder:
+            raise ValueError("Pluto TV could not match the completed file to an exact episode in this season.")
+        return None
+    saved: list[Path] = []
+    bundled: set[Path] = set()
+    show_folder = provider_handoff_show_folder(
+        explicit_folder, series, netflix_series_folder_name(series), {pluto.NAME}
+    ) if explicit_folder else None
+    for group, record in matches:
+        if (meta.media_kind.casefold() == "episode"
+                and meta.season_number == str(group.season)
+                and meta.episode_number == str(group.episode)):
+            episode_meta = meta
+        else:
+            episode_meta = netflix_episode_metadata(series, record)
+            episode_meta.source_site = pluto.NAME
+            identifier = clean_text(record.get("id"))
+            episode_meta.unique_ids = {"pluto": identifier} if identifier else {}
+        canonical = show_folder or netflix_show_folder(group.folder, series)
+        destination = jellyfin_season_folder(canonical, group.season)
+        base = safe_filename(
+            f"S{group.season:02d}E{group.episode:02d} {series.title}"
+            + (f" - {episode_meta.episode_title}" if episode_meta.episode_title else "")
+        )
+        targets = [(source, destination / (base + source.name[len(group.stem):])) for source in group.files]
+        duplicate = resolve_or_validate_media_targets(targets, group.files, pluto.NAME, skip_existing=skip_existing)
+        if not duplicate:
+            destination.mkdir(parents=True, exist_ok=True)
+            for source, target in targets:
+                if source != target:
+                    shutil.move(str(source), str(target))
+        video = next((target for _source, target in targets if target.suffix.casefold() in VIDEO_EXTENSIONS), None)
+        if canonical not in bundled:
+            saved.extend(ensure_netflix_series_bundle(series, canonical))
+            bundled.add(canonical)
+        if not video:
+            continue
+        nfo = video.with_suffix(".nfo")
+        if not (skip_existing and nfo.exists()):
+            nfo.write_text(build_nfo(episode_meta), encoding="utf-8")
+            saved.append(nfo)
+        thumb = video.with_name(f"{video.stem}-thumb{image_extension_from_url(episode_meta.thumb_url) or '.jpg'}")
+        if episode_meta.thumb_url and not thumb.exists():
+            path = download_binary(episode_meta.thumb_url, thumb)
+            if path:
+                saved.append(path)
+    if show_folder:
+        cleanup_empty_handoff_wrapper(explicit_folder, show_folder)
+    print(f"Pluto TV found {len(matches)} exact local episode(s) and saved {len(saved)} item(s).")
     return saved
 
 
@@ -5118,6 +5228,11 @@ def save_provider_series_metadata(
     skip_existing: bool = False,
     explicit_folder: str = "",
 ) -> list[Path] | None:
+    saved = save_pluto_series_metadata(
+        meta, settings, explicit_folder=explicit_folder, skip_existing=skip_existing
+    )
+    if saved is not None:
+        return saved
     saved = save_netflix_series_metadata(
         meta,
         settings,
@@ -5209,6 +5324,9 @@ def output_plan(
             explicit_folder=explicit_folder,
             skip_existing=skip_existing,
         )
+        match = organize_pluto_movie(
+            match, meta, settings, explicit_folder=explicit_folder, skip_existing=skip_existing
+        )
         match = organize_disneyplus_movie(
             match, meta, settings, explicit_folder=explicit_folder, skip_existing=skip_existing
         )
@@ -5234,6 +5352,9 @@ def output_plan(
     if is_netflix_movie(meta):
         base = netflix_movie_name(meta)
         return settings_output_dir(settings) / netflix.NAME / base, base
+    if meta.source_site == pluto.NAME and meta.media_kind.casefold() == "movie":
+        base = pluto_movie_name(meta)
+        return settings_output_dir(settings) / pluto.NAME / base, base
     if meta.source_site == netflix.NAME and meta.media_kind.casefold() == "series":
         return settings_output_dir(settings) / netflix_series_folder_name(meta), "tvshow"
     if (
@@ -5486,6 +5607,7 @@ def save_metadata_bundle_to_location(
     hbomax_movie_art = meta.source_site == hbomax.NAME and meta.media_kind.casefold() == "movie"
     paramountplus_movie_art = is_paramountplus_movie(meta)
     netflix_movie_art = is_netflix_movie(meta)
+    pluto_movie_art = meta.source_site == pluto.NAME and meta.media_kind.casefold() == "movie"
     bbc_iplayer_art = meta.source_site == bbc_iplayer.NAME
     if disneyplus_movie_art:
         saved.extend(save_disneyplus_show_art(meta, folder, base_name=base_name))
@@ -5493,7 +5615,7 @@ def save_metadata_bundle_to_location(
         saved.extend(save_hbomax_show_art(meta, folder, base_name=base_name))
     if paramountplus_movie_art:
         saved.extend(save_paramountplus_movie_art(meta, folder, base_name))
-    if netflix_movie_art:
+    if netflix_movie_art or pluto_movie_art:
         for artwork_type, url in (
             ("poster", meta.poster_url),
             ("backdrop", meta.fanart_url),
@@ -5516,6 +5638,7 @@ def save_metadata_bundle_to_location(
     if meta.source_site == crunchyroll.NAME or (
         meta.source_site in {
             netflix.NAME,
+            pluto.NAME,
             disneyplus.NAME,
             hbomax.NAME,
             paramountplus.NAME,
@@ -5532,6 +5655,9 @@ def save_metadata_bundle_to_location(
             saved.extend(save_crunchyroll_show_art(meta, show_folder))
         elif meta.source_site == netflix.NAME:
             saved.extend(save_netflix_show_art(netflix_parent_series_meta(meta), show_folder))
+        elif meta.source_site == pluto.NAME:
+            series_meta = metadata_from_provider_dict(meta.series_metadata) if meta.series_metadata else meta
+            saved.extend(save_netflix_show_art(series_meta, show_folder))
         elif meta.source_site == amazon.PRIME_NAME:
             saved.extend(save_amazon_prime_show_art(meta, show_folder))
         elif meta.source_site == disneyplus.NAME:
@@ -5548,7 +5674,7 @@ def save_metadata_bundle_to_location(
         else:
             saved.extend(save_paramountplus_show_art(meta, show_folder))
         return saved
-    if hbomax_movie_art or paramountplus_movie_art or netflix_movie_art or bbc_iplayer_art:
+    if hbomax_movie_art or paramountplus_movie_art or netflix_movie_art or pluto_movie_art or bbc_iplayer_art:
         return saved
     artwork_base = safe_filename(artwork_base_name) if artwork_base_name else base_name
     is_tvshow_bundle = meta.media_kind.casefold() == "series" and base_name == "tvshow" and not artwork_base_name

@@ -129,6 +129,38 @@ MOVIE = {
 
 
 class NetflixProviderTests(unittest.TestCase):
+    def test_current_public_title_model_restores_exact_logo_poster_and_episode_catalog(self) -> None:
+        title = {
+            "videoId": 80000000, "title": "Example Show", "__typename": "Show",
+            "shortSynopsis": "Series description.",
+            "boxshot300": {"url": "https://img.example/exact-poster.jpg"},
+            "logoStackCropped350": {"url": "https://img.example/exact-logo.png"},
+            "billboardOrStoryArt1280": {"url": "https://img.example/exact-backdrop.jpg"},
+            "seasons": {"totalCount": 1, "edges": [{"node": {"title": "Season 1", "episodes": {
+                "totalCount": 1, "edges": [{"node": {"videoId": 80000001, "number": 1,
+                    "title": "Beginning", "shortSynopsis": "First."}}],
+            }}}]},
+        }
+        context = {"models": {"graphqlClcs": {"data": {"query": {"clcsHookV2": {
+            "result": {"screen": {"componentTree": {"nodes": [{
+                "webLoggedOutDetailPage_data": {"videos": [title]},
+            }]}}},
+        }}}}}}
+        html = graphql_page({}, SERIES) + f'<script>netflix.reactContext = {json.dumps(context)};</script>'
+        with patch.object(netflix, "fetch_text", return_value=html):
+            item = netflix.extract_metadata("https://www.netflix.com/title/80000000")
+        self.assertEqual(item["poster_url"], "https://img.example/exact-poster.jpg")
+        self.assertEqual(item["logo_url"], "https://img.example/exact-logo.png")
+        self.assertEqual(item["fanart_url"], "https://img.example/exact-backdrop.jpg")
+        self.assertEqual(item["series_episodes"][0]["id"], "80000001")
+
+    def test_visible_release_year_precedes_later_page_creation_date(self):
+        movie = dict(MOVIE, dateCreated="2026-11-05")
+        page = html_page(movie) + "<div>2006</div>"
+        with patch.object(netflix, "fetch_text", return_value=page):
+            item = netflix.extract_metadata(MOVIE_URL)
+        self.assertEqual(item["year"], "2006")
+
     def test_trailer_duration_is_never_used_as_title_runtime(self):
         lines = ["Example Movie", "2026", "PG-13", "Comedy", "Trailers", "1m 25s"]
         self.assertEqual(netflix.parse_summary_runtime(lines), "")

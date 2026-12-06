@@ -37,10 +37,12 @@ def extract_metadata(url: str, timeout: int = 25) -> dict[str, Any]:
     graph = extract_graphql_data(html_text)
     requested_id = match_group(r"/(?:title|watch)/(\d+)", url)
     main_record = netflix_main_record(graph)
+    title_record = extract_public_title_record(html_text, requested_id)
     graph_type = clean_text(main_record.get("__typename")).casefold()
     graph_id = clean_text(main_record.get("videoId"))
     title = first_non_empty(
         clean_text(main_record.get("title")),
+        clean_text(title_record.get("title")),
         clean_text(video_object.get("name")),
         nested_text(state, "props", "pageProps", "metadata", "title"),
         clean_title(meta_value(html_text, "og:title")),
@@ -48,17 +50,18 @@ def extract_metadata(url: str, timeout: int = 25) -> dict[str, Any]:
     )
     plot = first_non_empty(
         clean_text(main_record.get("shortSynopsis")),
+        clean_text(title_record.get("shortSynopsis")),
         clean_text(video_object.get("description")),
         nested_text(state, "props", "pageProps", "metadata", "synopsis"),
         meta_value(html_text, "og:description"),
     )
     year = first_non_empty(
-        year_from_text(clean_text(main_record.get("availabilityStartTime"))),
+        parse_year(visible_lines),
+        nested_text(state, "props", "pageProps", "metadata", "year"),
         year_from_text(clean_text(video_object.get("startDate"))),
         year_from_text(clean_text(video_object.get("datePublished"))),
         year_from_text(clean_text(video_object.get("dateCreated"))),
-        nested_text(state, "props", "pageProps", "metadata", "year"),
-        parse_year(visible_lines),
+        year_from_text(clean_text(main_record.get("availabilityStartTime"))),
     )
     rating = first_non_empty(
         nested_text(main_record, "contentAdvisory", "certificationValue"),
@@ -90,10 +93,13 @@ def extract_metadata(url: str, timeout: int = 25) -> dict[str, Any]:
         cast = dedupe(parse_starring_fallback(visible_lines))
     poster = first_non_empty(
         netflix_artwork(main_record, "BOXSHOT"),
+        nested_text(title_record, "boxshot300", "url"),
         nested_text(state, "props", "pageProps", "metadata", "boxArt", "url"),
     )
     fanart = first_non_empty(
         netflix_artwork(main_record, "BILLBOARD"),
+        nested_text(title_record, "billboardOrStoryArt1280", "url"),
+        nested_text(title_record, "billboardOrStoryArt960", "url"),
         nested_text(state, "props", "pageProps", "metadata", "storyArt", "url"),
         nested_text(state, "props", "pageProps", "metadata", "bg", "url"),
         meta_value(html_text, "og:image"),
@@ -101,6 +107,8 @@ def extract_metadata(url: str, timeout: int = 25) -> dict[str, Any]:
     logo = first_non_empty(
         netflix_artwork(main_record, "LOGO_HORIZONTAL_CROPPED"),
         netflix_artwork(main_record, "BRAND_LOGO_CROPPED"),
+        nested_text(title_record, "logoStackCropped350", "url"),
+        nested_text(title_record, "brandLogoCropped48h", "url"),
     )
     supplemental = netflix_supplemental_videos(main_record, graph)
     trailer_item = next((item for item in supplemental if item["kind"] == "TRAILER"), None)
@@ -120,6 +128,8 @@ def extract_metadata(url: str, timeout: int = 25) -> dict[str, Any]:
         else ""
     )
     graph_episodes, catalog_complete = netflix_graph_episode_records(main_record, graph, title)
+    if not graph_episodes and title_record:
+        graph_episodes, catalog_complete = netflix_graph_episode_records(title_record, {}, title)
     episodes = graph_episodes or netflix_episode_records([video_object, state], title)
     if episodes and not graph_episodes:
         catalog_complete = True
@@ -206,6 +216,28 @@ def extract_graphql_data(html_text: str) -> dict[str, Any]:
         return {}
     data = payload.get("data", {}) if isinstance(payload, dict) else {}
     return data if isinstance(data, dict) else {}
+
+
+def extract_public_title_record(html_text: str, requested_id: str) -> dict[str, Any]:
+    """Read the exact title from Netflix's current logged-out page model."""
+    if not requested_id:
+        return {}
+    match = re.search(r"netflix\.reactContext\s*=\s*(\{.*?\});\s*</script>", html_text, re.DOTALL)
+    if not match:
+        return {}
+    try:
+        encoded = re.sub(r"\\x([0-9a-fA-F]{2})", r"\\u00\1", match.group(1))
+        context = json.loads(encoded)
+        queries = context["models"]["graphqlClcs"]["data"]
+        for query in queries.values():
+            nodes = query["clcsHookV2"]["result"]["screen"]["componentTree"]["nodes"]
+            for node in nodes:
+                for video in node.get("webLoggedOutDetailPage_data", {}).get("videos", []):
+                    if str(video.get("videoId")) == requested_id:
+                        return video
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    return {}
 
 
 def netflix_main_record(graph: dict[str, Any]) -> dict[str, Any]:
