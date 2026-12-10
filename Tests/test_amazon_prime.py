@@ -137,6 +137,32 @@ PAGES = {
 
 
 class AmazonPrimeProviderTests(unittest.TestCase):
+    def test_movie_page_does_not_require_a_season_or_episode_guide(self):
+        movie = header(1, 2003)
+        movie.update({"title": "Elf", "titleType": "movie", "entityType": "Movie", "duration": 5526})
+        for key in ("parentTitle", "seasonNumber"):
+            movie.pop(key)
+        movie_page = {"init": {"preparations": {"body": {"atf": {"state": {
+            "detail": {"headerDetail": {"movie-gti": movie}},
+        }}}}}}
+        url = "https://www.primevideo.com/region/na/detail/0LUSPO7CRMNGACJONCVX0A6PD0"
+        with patch.object(amazon, "prime_page", return_value=movie_page) as fetch, patch.object(
+            amazon, "prime_season_links", side_effect=AssertionError("Movie entered season lookup")
+        ):
+            item = amazon.extract_metadata(url)
+        fetch.assert_called_once()
+        self.assertEqual(item["media_kind"], "movie")
+        self.assertEqual(item["title"], "Elf")
+        self.assertEqual(item["year"], "2003")
+        self.assertEqual(item["runtime_minutes"], "92")
+        self.assertEqual(item["unique_ids"]["primevideo"], "0LUSPO7CRMNGACJONCVX0A6PD0")
+        self.assertEqual(item["directors"], ["Director Person"])
+        self.assertEqual(item["logo_url"], "https://img.example/logo.png")
+        self.assertNotIn("series_episodes", item)
+        meta = base.metadata_from_provider_dict(item)
+        self.assertEqual(meta.media_kind, "movie")
+        self.assertIn("<movie>", base.build_nfo(meta))
+
     def test_advertised_season_without_episode_guide_is_rejected(self):
         first = page(1, "SEASON0001", "EPISODE001", 2025)
         broken_second = copy.deepcopy(page(2, "SEASON0002", "EPISODE002", 2026))

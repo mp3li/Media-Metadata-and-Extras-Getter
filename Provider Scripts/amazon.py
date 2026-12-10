@@ -118,6 +118,8 @@ def extract_prime_metadata(url: str, timeout: int = 25) -> dict[str, Any]:
     header = first_detail(state, "headerDetail")
     if not header:
         raise ValueError("Prime Video page did not expose public title metadata.")
+    if clean_text(header.get("titleType")).casefold() == "movie" or clean_text(header.get("entityType")).casefold() == "movie":
+        return prime_movie_metadata(header, state, normalized)
     requested_id = prime_compact_id(normalized)
     season_links = prime_season_links(state, normalized)
     pages: dict[str, dict[str, Any]] = {prime_compact_id(normalized): initial}
@@ -322,6 +324,25 @@ def prime_series_metadata(
         "series_episodes": records,
         "folder_name_override": title,
     }
+
+
+def prime_movie_metadata(header: dict[str, Any], state: dict[str, Any], source_url: str) -> dict[str, Any]:
+    # Keep the provider's shared artwork, credits and rating mapping for movies.
+    item = prime_series_metadata(
+        header, [(0, header, source_url)], [], source_url,
+        trailer_url=prime_trailer_page_url(state, source_url),
+    )
+    for key in ("show_title", "series_start_year", "series_end_year", "series_is_current", "series_episodes"):
+        item.pop(key, None)
+    item.update({
+        "media_kind": "movie",
+        "title": clean_text(header.get("title")),
+        "folder_name_override": clean_text(header.get("title")),
+        "runtime_minutes": runtime_minutes(header),
+    })
+    add_field(item["extra_fields"], "Runtime seconds", int_value(header.get("duration")))
+    add_field(item["extra_fields"], "Prime Video GTI", header.get("catalogId"))
+    return item
 
 
 def prime_episode_metadata(series: dict[str, Any], record: dict[str, Any], source_url: str) -> dict[str, Any]:
